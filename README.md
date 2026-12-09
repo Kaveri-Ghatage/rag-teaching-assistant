@@ -1,11 +1,12 @@
 # RAG-Based AI Teaching Assistant
+
+![tests](https://github.com/Kaveri-Ghatage/rag-teaching-assistant/actions/workflows/tests.yml/badge.svg)
+
 IEEE Published Research | Kaggle Top 10% | GATE 2025
 
 Ask a question about lecture videos and get a short answer that points to the exact video and minute to watch. It uses hybrid retrieval (dense + keyword), a cross-encoder reranker, a confidence gate that refuses questions the course does not cover, and a local LLM (LLaMA 3.2 through Ollama).
 
 Origin: This project extends the RAG teaching-assistant idea from CodeWithHarry's Sigma Web Development course. My additions: hybrid retrieval (FAISS + BM25 + Reciprocal Rank Fusion), cross-encoder reranking, a confidence gate for off-topic questions, a tool-calling agent, and a reproducible evaluation (see Results).
-
-**Demo video:** _(add link)_
 
 ## What it does
 - Turns lecture videos into searchable passages (Whisper speech-to-text, then passages of about 60 words with timestamps).
@@ -142,6 +143,13 @@ export EMBEDDINGS_FILE=embeddings_merged.joblib INDEX_FILE=faiss_index_merged.bi
 uvicorn api:app --host 0.0.0.0 --port 8000     # open http://localhost:8000
 ```
 Without the two environment variables the original per-segment index is used.
+
+## Run the tests
+
+pip install pytest
+pytest -q
+
+The unit tests cover the Reciprocal Rank Fusion logic and run automatically on every push with GitHub Actions.
 
 ## Reproduce the evaluation
 ```bash

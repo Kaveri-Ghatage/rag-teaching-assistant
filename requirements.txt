@@ -21,3 +21,6 @@ langchain-ollama>=0.1.0
 
 # Note: Ollama must be installed separately - https://ollama.ai
 # Required Ollama models: llama3.2, bge-m3
+
+# Agent routing
+langgraph>=1.0

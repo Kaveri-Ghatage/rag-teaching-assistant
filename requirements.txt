@@ -24,3 +24,4 @@ langchain-ollama>=0.1.0
 
 # Agent routing
 langgraph>=1.0
+mcp~=1.2

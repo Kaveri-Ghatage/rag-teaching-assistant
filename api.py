@@ -6,9 +6,13 @@ Run (Ollama must be running with llama3.2 and bge-m3 pulled):
 Then open http://localhost:8000 in a browser, or call the API:
     curl -X POST localhost:8000/ask -H "Content-Type: application/json" \
          -d '{"question": "How do I create a link in HTML?"}'
+
+On start-up the server loads the search index, the reranker and both Ollama models, so the first
+question is not slow. Start-up takes a minute or more on a CPU-only laptop.
 """
 import os
 import time
+from contextlib import asynccontextmanager
 from typing import List
 
 import requests
@@ -18,6 +22,13 @@ from pydantic import BaseModel, Field
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 LLM_MODEL = os.environ.get("LLM_MODEL", "llama3.2")
+# A CPU-only laptop can need several minutes for a long answer, so the wait limit is generous.
+LLM_TIMEOUT = float(os.environ.get("LLM_TIMEOUT", "600"))
+# Keep the model in memory between questions, and cap the answer length (1 to 2 sentences is short).
+LLM_KEEP_ALIVE = os.environ.get("LLM_KEEP_ALIVE", "30m")
+LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "100"))
+# Only the best few passages go to the language model: a shorter prompt means a faster answer on a CPU.
+PROMPT_PASSAGES = int(os.environ.get("PROMPT_PASSAGES", "3"))
 
 # Confidence gate: if even the best passage scores below this reranker score, the course probably does
 # not cover the question, so we say so without calling the language model. -7.44 is the 5th percentile
@@ -27,7 +38,36 @@ REFUSE_BELOW = float(os.environ.get("REFUSE_BELOW", "-7.44"))
 NOT_COVERED = ("The course does not seem to cover this question. "
                "Try asking about a topic from the lectures, for example HTML, CSS or JavaScript basics.")
 
-app = FastAPI(title="RAG Teaching Assistant", version="1.0")
+
+def warm_up() -> None:
+    """Load everything once at start-up. Failures are printed, not raised, so the server still starts."""
+    try:
+        from hybrid_retrieval import hybrid_retrieve
+
+        hybrid_retrieve("warm up", dense_k=5, sparse_k=5, fused_k=5, final_k=1)
+        print("[warm-up] search index and reranker loaded")
+    except Exception as e:  # noqa: BLE001
+        print(f"[warm-up] search not warmed up: {e}")
+    try:
+        requests.post(
+            f"{OLLAMA_URL}/api/generate",
+            json={"model": LLM_MODEL, "prompt": "Hi", "stream": False, "keep_alive": LLM_KEEP_ALIVE,
+                  "options": {"num_predict": 1}},
+            timeout=LLM_TIMEOUT,
+        ).raise_for_status()
+        print("[warm-up] language model loaded")
+    except Exception as e:  # noqa: BLE001
+        print(f"[warm-up] language model not warmed up: {e}")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if os.environ.get("SKIP_WARMUP") != "1":
+        warm_up()
+    yield
+
+
+app = FastAPI(title="RAG Teaching Assistant", version="1.0", lifespan=lifespan)
 
 
 class Question(BaseModel):
@@ -58,28 +98,37 @@ def retrieve(question: str, top_k: int):
 def is_covered(df) -> bool:
     """True if the best retrieved passage is relevant enough to answer from."""
     return float(df["rerank_score"].max()) >= REFUSE_BELOW
-    
+
+
 def build_prompt(question: str, df) -> str:
-    df = df.copy()
-    df["at"] = df["start"].apply(lambda s: f"{int(s // 60)}:{int(s % 60):02d}")
-    chunks = df[["title", "number", "at", "text"]].to_json(orient="records")
+    passages = "\n\n".join(str(t) for t in df["text"].head(PROMPT_PASSAGES))
     return (
-        "You are a teaching assistant for a web development course. Below are transcript "
-        "excerpts (video title, video number, time in minutes:seconds, text):\n\n"
-        f"{chunks}\n---------------------------------\n"
+        "You are a teaching assistant for a web development course. Use only the lecture text below.\n\n"
+        f"{passages}\n---------------------------------\n"
         f"Student question: {question}\n\n"
-        "Answer in 2 to 4 short sentences, speaking directly to the student. Use only the "
-        "excerpts. First give the answer briefly, then say which video (number and title) "
-        "and the minute:second to watch it. If the excerpts do not cover the question, say "
-        "the course does not seem to cover it. Do not mention excerpts or chunks."
+        "Answer in 1 or 2 short sentences, speaking directly to the student. "
+        "Do not mention the video, the time, or the lecture text."
     )
+
+
+def watch_line(df) -> str:
+    """The video and minute to watch, written by code from the best passage, not by the language model."""
+    best = df.sort_values("rerank_score", ascending=False).iloc[0]
+    s = float(best["start"])
+    return f"Watch: video {best['number']}, \"{best['title']}\", at {int(s // 60)}:{int(s % 60):02d}."
 
 
 def ask_llm(prompt: str) -> str:
     r = requests.post(
         f"{OLLAMA_URL}/api/generate",
-        json={"model": LLM_MODEL, "prompt": prompt, "stream": False},
-        timeout=120,
+        json={
+            "model": LLM_MODEL,
+            "prompt": prompt,
+            "stream": False,
+            "keep_alive": LLM_KEEP_ALIVE,
+            "options": {"num_predict": LLM_MAX_TOKENS},
+        },
+        timeout=LLM_TIMEOUT,
     )
     r.raise_for_status()
     return r.json()["response"]
@@ -97,7 +146,7 @@ def ask(body: Question):
         df = retrieve(body.question, body.top_k)
         if not is_covered(df):
             return Answer(answer=NOT_COVERED, sources=[], latency_seconds=round(time.time() - start, 2))
-        answer = ask_llm(build_prompt(body.question, df))
+        answer = ask_llm(build_prompt(body.question, df)).strip() + "\n\n" + watch_line(df)
     except requests.RequestException as e:
         raise HTTPException(status_code=503, detail=f"Could not reach Ollama at {OLLAMA_URL}: {e}")
     sources = [
@@ -116,4 +165,3 @@ def ask(body: Question):
 @app.get("/")
 def index():
     return FileResponse(os.path.join(os.path.dirname(__file__), "static", "index.html"))
-    

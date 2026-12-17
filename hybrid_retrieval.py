@@ -22,10 +22,10 @@ from embedding_utils import embed_query
 from fusion import reciprocal_rank_fusion
 
 print("Loading real chunk data and indices...")
-# Defaults use the original per-segment data; set EMBEDDINGS_FILE / INDEX_FILE to use the merged passages
+# Defaults use the merged passages; set EMBEDDINGS_FILE / INDEX_FILE to use other data
 # (embeddings_merged.joblib / faiss_index_merged.bin).
-df = joblib.load(os.environ.get("EMBEDDINGS_FILE", "embeddings.joblib"))
-faiss_index = faiss.read_index(os.environ.get("INDEX_FILE", "faiss_index.bin"))
+df = joblib.load(os.environ.get("EMBEDDINGS_FILE", "embeddings_merged.joblib"))
+faiss_index = faiss.read_index(os.environ.get("INDEX_FILE", "faiss_index_merged.bin"))
 faiss.extract_index_ivf(faiss_index).nprobe = 10
 
 # Build BM25 index once at startup (cheap - milliseconds)

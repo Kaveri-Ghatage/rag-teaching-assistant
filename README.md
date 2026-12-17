@@ -6,14 +6,37 @@
 
 Ask a question about lecture videos and get a short answer that points to the exact video and minute to watch. It uses hybrid retrieval (dense + keyword), a cross-encoder reranker, a confidence gate that refuses questions the course does not cover, and a local LLM (LLaMA 3.2 through Ollama).
 
-**Origin:** This project extends the RAG teaching-assistant idea from CodeWithHarry's Sigma Web Development course. My additions: hybrid retrieval (FAISS + BM25 + Reciprocal Rank Fusion), cross-encoder reranking, a confidence gate for off-topic questions, a tool-calling agent, and a reproducible evaluation (see Results).
+**Origin:** This project extends the RAG teaching-assistant idea from CodeWithHarry's Sigma Web Development course. My additions: hybrid retrieval (FAISS + BM25 + Reciprocal Rank Fusion), cross-encoder reranking, a confidence gate for off-topic questions, a tool-calling agent, a LangGraph router behind the web API, an MCP server, and a reproducible evaluation (see Results).
 
 ## What it does
 
 - Turns lecture videos into searchable passages (Whisper speech-to-text, then passages of about 60 words with timestamps).
-- Answers in 2 to 4 sentences and names the video, title and minute to watch, with the source passages shown below the answer.
+- Answers in 1 or 2 short sentences and names the video, title and minute to watch, with the source passages shown below the answer.
 - Says "the course does not seem to cover this" when the best passage is not relevant enough, instead of making something up.
 - Everything runs locally (Ollama, FAISS, BM25); no paid API is needed.
+
+## LangGraph router (used by the web API)
+
+`graph_router.py` is a LangGraph state graph, and `POST /ask` in `api.py` sends every question through it.
+
+| Route | When | What happens |
+|---|---|---|
+| `small_talk` | The message is only a greeting or thanks | Short reply, no search |
+| `answer` | The best passage passes the confidence gate | The model answers from the passages; code adds the video and minute |
+| `refuse` | The best passage scores below the gate | "Not covered" message, no model call |
+| `error` | Search or model still fails after one retry | `/ask` returns HTTP 503 (the terminal version shows a polite message) |
+
+The response includes the route taken, and the router logs the route and time. Run it in the terminal with `python graph_router.py`.
+
+## MCP server
+
+`mcp_server.py` offers the lecture search as an MCP (Model Context Protocol) tool named `search_lectures`, so MCP clients can find it and call it over stdio.
+
+```
+python mcp_server.py
+```
+
+It was checked on a Colab T4 with a Python MCP client: the tool was listed and returned real lecture passages.
 
 ## Tool-calling agent
 
@@ -36,7 +59,7 @@ A hand-written set of 10 questions (`eval_set.py`, run with `python eval_agent.p
 | Stricter system prompt | 5/5 | 3/3 | 0/2 | 8/10 |
 | Plus a rule for greetings and thanks | 5/5 | 3/3 | 2/2 | 10/10 |
 
-What this showed: retrieval and the confidence gate worked whenever the tool was called. The failures were the small 3B model choosing the wrong tool behaviour (skipping the tool, or searching the lectures for "Hi!"). Caveat: only 10 questions, written before tuning, so 10/10 is not a general accuracy claim. A larger 40-question set is next, and answer quality (faithfulness, timestamps) is not measured yet.
+What this showed: retrieval and the confidence gate worked whenever the tool was called. The failures were the small 3B model choosing the wrong tool behaviour (skipping the tool, or searching the lectures for "Hi!"). Caveat: only 10 questions, written before tuning, so 10/10 is not a general accuracy claim. The result was 10/10 again after search switched to the merged passages. A larger 40-question set is next; the agent's answer text and timestamps are not scored by this test.
 
 On a CPU-only laptop an answer takes about 2 to 3 minutes; the timings below were measured on a Colab T4 GPU.
 
@@ -137,7 +160,7 @@ FAISS IVF-Flat is 57x faster than brute-force cosine search on the same data (11
 
 ## Tech stack
 
-Whisper large-v2, BGE-M3 (Ollama), FAISS IVF-Flat, BM25 (rank_bm25), Reciprocal Rank Fusion, cross-encoder/ms-marco-MiniLM-L-6-v2 (sentence-transformers), LLaMA 3.2 (Ollama, function calling), FastAPI, LangChain, Docker, Python, pytest, GitHub Actions.
+Whisper large-v2, BGE-M3 (Ollama), FAISS IVF-Flat, BM25 (rank_bm25), Reciprocal Rank Fusion, cross-encoder/ms-marco-MiniLM-L-6-v2 (sentence-transformers), LLaMA 3.2 (Ollama, function calling), LangGraph, MCP, FastAPI, LangChain, Docker, Python, pytest, GitHub Actions.
 
 ## Quick start
 
@@ -147,34 +170,26 @@ cd rag-teaching-assistant
 pip install -r requirements.txt
 ollama pull llama3.2
 ollama pull bge-m3
-# use the merged passages (recommended)
-export EMBEDDINGS_FILE=embeddings_merged.joblib INDEX_FILE=faiss_index_merged.bin
 uvicorn api:app --host 0.0.0.0 --port 8000     # open http://localhost:8000
 ```
 
-Without the two environment variables the original per-segment index is used.
-
-On Windows PowerShell, set the variables like this instead of `export`:
-
-```
-$env:EMBEDDINGS_FILE="embeddings_merged.joblib"
-$env:INDEX_FILE="faiss_index_merged.bin"
-```
+Search uses the merged passages by default. Set `EMBEDDINGS_FILE` and `INDEX_FILE` to use other data, for example the original segments (`embeddings.joblib`, `faiss_index.bin`).
 
 ## Run the tests
 
 ```
-pip install pytest
-pytest -q
+pip install pytest langgraph mcp~=1.2 fastapi httpx requests pandas
+python -m pytest -q
 ```
 
-The unit tests cover the Reciprocal Rank Fusion logic. The function lives in `fusion.py`, separate from `hybrid_retrieval.py`, so it can be tested without loading the embeddings, the FAISS index or the models. The tests run automatically on every push with GitHub Actions (`.github/workflows/tests.yml`).
+19 tests cover Reciprocal Rank Fusion, the router (including retry and failure handling), the `/ask` endpoint and the MCP server. They use a fake search and model, so they do not need the index or Ollama. They run on every push with GitHub Actions (`.github/workflows/tests.yml`). Behaviour with the real models is checked separately by the evaluation scripts and by hand.
 
 ## Reproduce the evaluation
 
 ```
 EMBEDDINGS_FILE=embeddings_merged.joblib INDEX_FILE=faiss_index_merged.bin python evaluate_retrieval.py --n 1000
-python evaluate_retrieval.py --n 1000      # original short segments, same questions
+# original short segments, same questions
+EMBEDDINGS_FILE=embeddings.joblib INDEX_FILE=faiss_index.bin python evaluate_retrieval.py --n 1000
 EMBEDDINGS_FILE=embeddings_merged.joblib INDEX_FILE=faiss_index_merged.bin python evaluate_answers.py --n 50
 python eval_agent.py                       # agent routing evaluation (10 questions)
 ```

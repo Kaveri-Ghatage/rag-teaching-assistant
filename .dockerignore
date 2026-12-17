@@ -1,5 +1,12 @@
 .git
+.github
+.pytest_cache
 __pycache__
 *.pyc
+tests
+jsons
+# original short segments: only needed for evaluation, not by the running app
+embeddings.joblib
+faiss_index.bin
 prompt.txt
 response.txt

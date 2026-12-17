@@ -1,12 +1,32 @@
 name: tests
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
       - run: pip install pytest langgraph mcp~=1.2 fastapi httpx requests pandas
       - run: python -m pytest -q
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build the image
+        run: docker build -t rag-assistant .
+      - name: Start the container and check it answers
+        run: |
+          docker run -d --name app -p 8000:8000 -e SKIP_WARMUP=1 rag-assistant
+          for i in $(seq 1 30); do curl -fs localhost:8000/health && break; sleep 2; done
+          curl -fs localhost:8000/health
+          # no Ollama here, so readiness must say "not ready"
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8000/ready)" = "503"
+          docker exec app python -c "import api, agent, hybrid_retrieval"
+      - name: Show logs if something failed
+        if: failure()
+        run: docker logs app

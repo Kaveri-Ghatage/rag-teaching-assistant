@@ -19,7 +19,7 @@
 <body>
 <h1>RAG Teaching Assistant</h1>
 <p class="sub">Ask a question about the course. The answer is grounded in the lecture transcripts.</p>
-<form id="f"><input id="q" placeholder="e.g. How do I create a link in HTML?" required minlength="3"><button id="b">Ask</button></form>
+<form id="f"><input id="q" placeholder="e.g. How do I create a link in HTML?" required minlength="2" maxlength="500"><button id="b">Ask</button></form>
 <div id="answer"></div>
 <div id="sources"></div>
 <script>
@@ -31,7 +31,7 @@ f.addEventListener('submit',async e=>{
   try{
     const r=await fetch('/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:q.value})});
     const d=await r.json();
-    if(!r.ok){a.textContent=d.detail||'Something went wrong';return}
+    if(!r.ok){a.textContent=typeof d.detail==='string'?d.detail:'Something went wrong';return}
     a.textContent=d.answer;
     s.innerHTML='<h3>Sources</h3>'+d.sources.map(x=>'<div class="src"><div class="meta">Video '+esc(x.number)+': '+esc(x.title)+' ('+x.start+'s to '+x.end+'s)</div>'+esc(x.text)+'</div>').join('')+'<p class="meta">Answered in '+d.latency_seconds+' s</p>';
   }catch(err){a.textContent='Could not reach the server.'}

@@ -10,6 +10,7 @@ def client(monkeypatch):
     """The real API and router, with fake search and model."""
     monkeypatch.setattr(api, "is_small_talk", lambda text: text == "hi")
     monkeypatch.setattr(api, "ask_llm", lambda prompt: "fake answer")
+    api._recent.clear()
     return TestClient(api.app)
 
 
@@ -45,3 +46,52 @@ def test_search_failure_returns_503(client, monkeypatch):
 
     monkeypatch.setattr(api, "retrieve", broken)
     assert client.post("/ask", json={"question": "What is a selector?"}).status_code == 503
+
+
+def test_too_many_questions_get_429(client, monkeypatch):
+    fake_search(monkeypatch, 5.0)
+    monkeypatch.setattr(api, "RATE_LIMIT", 2)
+    codes = [client.post("/ask", json={"question": "What is a selector?"}).status_code for _ in range(3)]
+    assert codes == [200, 200, 429]
+
+
+def test_blank_question_is_rejected(client):
+    assert client.post("/ask", json={"question": "     "}).status_code == 422
+
+
+def test_every_response_has_a_request_id(client):
+    assert client.get("/health").headers["X-Request-ID"]
+
+
+class FakeTags:
+    def __init__(self, names):
+        self.names = names
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return {"models": [{"name": n} for n in self.names]}
+
+
+def test_ready_when_models_are_pulled(client, monkeypatch):
+    monkeypatch.setattr(api.os.path, "exists", lambda path: True)
+    monkeypatch.setattr(api.requests, "get",
+                        lambda *a, **k: FakeTags(["llama3.2:latest", "bge-m3:latest"]))
+    assert client.get("/ready").status_code == 200
+
+
+def test_not_ready_when_a_model_is_missing(client, monkeypatch):
+    monkeypatch.setattr(api.os.path, "exists", lambda path: True)
+    monkeypatch.setattr(api.requests, "get", lambda *a, **k: FakeTags(["llama3.2:latest"]))
+    response = client.get("/ready")
+    assert response.status_code == 503
+    assert response.json()["detail"] == ["model not pulled: bge-m3"]
+
+
+def test_not_ready_when_ollama_is_down(client, monkeypatch):
+    def down(*args, **kwargs):
+        raise api.requests.ConnectionError()
+
+    monkeypatch.setattr(api.requests, "get", down)
+    assert client.get("/ready").status_code == 503

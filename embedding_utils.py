@@ -9,7 +9,9 @@ BATCH_SIZE = 32
 
 
 def _embed_batch(texts):
-    r = requests.post(f"{OLLAMA_URL}/api/embed", json={"model": "bge-m3", "input": texts})
+    r = requests.post(f"{OLLAMA_URL}/api/embed", json={"model": "bge-m3", "input": texts},
+                      timeout=float(os.environ.get("EMBED_TIMEOUT", "120")))
+    r.raise_for_status()
     return r.json()["embeddings"]
 
 

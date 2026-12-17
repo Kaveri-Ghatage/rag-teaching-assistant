@@ -1,33 +1,36 @@
 services:
   ollama:
     image: ollama/ollama
-    ports:
-      - "11434:11434"
     volumes:
       - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
 
-  app:
-    build: .
+  # Runs once: downloads the two models into the shared volume.
+  models:
+    image: ollama/ollama
     depends_on:
-      - ollama
+      ollama:
+        condition: service_healthy
     environment:
-      - OLLAMA_URL=http://ollama:11434
-      - EMBEDDINGS_FILE=embeddings_merged.joblib
-      - INDEX_FILE=faiss_index_merged.bin
-    stdin_open: true
-    tty: true
+      - OLLAMA_HOST=ollama:11434
+    entrypoint: ["/bin/sh", "-c", "ollama pull llama3.2 && ollama pull bge-m3"]
 
   api:
     build: .
-    command: uvicorn api:app --host 0.0.0.0 --port 8000
     depends_on:
-      - ollama
+      models:
+        condition: service_completed_successfully
     environment:
       - OLLAMA_URL=http://ollama:11434
-      - EMBEDDINGS_FILE=embeddings_merged.joblib
-      - INDEX_FILE=faiss_index_merged.bin
+      - RATE_LIMIT_PER_MINUTE=20
     ports:
       - "8000:8000"
+    restart: unless-stopped
 
 volumes:
   ollama_data:

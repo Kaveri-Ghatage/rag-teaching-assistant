@@ -28,6 +28,36 @@ Ask a question about lecture videos and get a short answer that points to the ex
 
 The response includes the route taken, and the router logs the route and time. Run it in the terminal with `python graph_router.py`.
 
+## Running it as a service
+
+```
+docker compose up --build
+```
+
+This starts Ollama, downloads both models once, and serves the app on http://localhost:8000.
+
+| Feature | Behaviour |
+|---|---|
+| `GET /health` | The web server is running |
+| `GET /ready` | Index files exist and Ollama has both models, otherwise HTTP 503 with the reason |
+| Rate limit | 20 questions per minute per client by default (`RATE_LIMIT_PER_MINUTE`), then HTTP 429 |
+| Request log | Every request is logged with an id, status and time; the id is returned as `X-Request-ID` |
+| Container | Runs as a non-root user, with a health check |
+
+GitHub Actions builds the image and checks that the container starts on every push. The rate limit is kept in memory, so it applies to one server process. There is no login, and the app has not been load tested or run with real users.
+
+## Experiments
+
+Changes that were tried, measured and not kept:
+
+| Change | Result |
+|---|---|
+| Add video titles to BM25 and the reranker | 1,000 questions: Recall@1 40.9% to 41.2%, Recall@5 64.0% to 62.4% |
+| Ask the model to admit when the text does not answer | Ignored on all 10 hand-checked questions |
+| llama3.1:8b instead of llama3.2 | No clear gain on the same 10 questions |
+
+The hand check showed that several wrong answers came from retrieval missing the right lecture, so retrieval is the next thing to improve.
+
 ## MCP server
 
 `mcp_server.py` offers the lecture search as an MCP (Model Context Protocol) tool named `search_lectures`, so MCP clients can find it and call it over stdio.
@@ -182,7 +212,7 @@ pip install pytest langgraph mcp~=1.2 fastapi httpx requests pandas
 python -m pytest -q
 ```
 
-19 tests cover Reciprocal Rank Fusion, the router (including retry and failure handling), the `/ask` endpoint and the MCP server. They use a fake search and model, so they do not need the index or Ollama. They run on every push with GitHub Actions (`.github/workflows/tests.yml`). Behaviour with the real models is checked separately by the evaluation scripts and by hand.
+25 tests cover Reciprocal Rank Fusion, the router (including retry and failure handling), the `/ask` endpoint and the MCP server. They use a fake search and model, so they do not need the index or Ollama. They run on every push with GitHub Actions (`.github/workflows/tests.yml`). Behaviour with the real models is checked separately by the evaluation scripts and by hand.
 
 ## Reproduce the evaluation
 

@@ -13,21 +13,28 @@ question is not slow. Start-up takes a minute or more on a CPU-only laptop.
 import logging
 import os
 import time
+import uuid
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from typing import List
 
 import requests
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from graph_router import ask as run_graph, build_graph
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s")
 logging.getLogger("router").setLevel(logging.INFO)
+log = logging.getLogger("api")
+log.setLevel(logging.INFO)
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 LLM_MODEL = os.environ.get("LLM_MODEL", "llama3.2")
+EMBED_MODEL = "bge-m3"
+# Most questions one client may ask per minute. 0 switches the limit off.
+RATE_LIMIT = int(os.environ.get("RATE_LIMIT_PER_MINUTE", "20"))
 # A CPU-only laptop can need several minutes for a long answer, so the wait limit is generous.
 LLM_TIMEOUT = float(os.environ.get("LLM_TIMEOUT", "600"))
 # Keep the model in memory between questions, and cap the answer length (1 to 2 sentences is short).
@@ -78,7 +85,41 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="RAG Teaching Assistant", version="1.0", lifespan=lifespan)
 
 
+_recent = defaultdict(deque)  # client address -> times of its recent questions
+
+
+def too_many_requests(client: str) -> bool:
+    """Sliding one-minute window, kept in memory (enough for a single server process)."""
+    now = time.monotonic()
+    times = _recent[client]
+    while times and now - times[0] > 60:
+        times.popleft()
+    if RATE_LIMIT and len(times) >= RATE_LIMIT:
+        return True
+    times.append(now)
+    return False
+
+
+@app.middleware("http")
+async def limit_and_log(request: Request, call_next):
+    """Rate-limit /ask, and log every request with an id that is also returned to the caller."""
+    request_id = uuid.uuid4().hex[:8]
+    start = time.time()
+    client = request.client.host if request.client else "unknown"
+    if request.url.path == "/ask" and too_many_requests(client):
+        response = JSONResponse({"detail": "Too many questions. Please wait a minute."},
+                                status_code=429, headers={"Retry-After": "60"})
+    else:
+        response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    log.info("id=%s %s %s status=%d seconds=%.2f", request_id, request.method,
+             request.url.path, response.status_code, time.time() - start)
+    return response
+
+
 class Question(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     question: str = Field(..., min_length=2, max_length=500)
     top_k: int = Field(5, ge=1, le=10)
 
@@ -170,7 +211,29 @@ def run_router(question: str, top_k: int):
 
 @app.get("/health")
 def health():
+    """Liveness: the web server is running."""
     return {"status": "ok"}
+
+
+@app.get("/ready")
+def ready():
+    """Readiness: the index files exist and Ollama has both models."""
+    problems = [f"missing file: {name}" for name in (
+        os.environ.get("EMBEDDINGS_FILE", "embeddings_merged.joblib"),
+        os.environ.get("INDEX_FILE", "faiss_index_merged.bin")) if not os.path.exists(name)]
+    try:
+        r = requests.get(f"{OLLAMA_URL}/api/tags", timeout=5)
+        r.raise_for_status()
+        names = [m["name"] for m in r.json()["models"]]
+        for model in (LLM_MODEL, EMBED_MODEL):
+            wanted = model if ":" in model else model + ":latest"
+            if wanted not in names:
+                problems.append(f"model not pulled: {model}")
+    except requests.RequestException:
+        problems.append("Ollama is not reachable")
+    if problems:
+        raise HTTPException(status_code=503, detail=problems)
+    return {"status": "ready"}
 
 
 @app.post("/ask", response_model=Answer)
@@ -179,7 +242,7 @@ def ask(body: Question):
     result, df = run_router(body.question, body.top_k)
     route = result["route"]
     if route == "error":
-        raise HTTPException(status_code=503, detail=f"Could not get an answer. Check that Ollama is running at {OLLAMA_URL}.")
+        raise HTTPException(status_code=503, detail="Could not get an answer right now. Please try again.")
     answer = NOT_COVERED if route == "refuse" else result["answer"]
     sources = [
         Source(
